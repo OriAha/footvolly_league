@@ -37,6 +37,7 @@ export function snapshot(games, teams) {
   for (const x of games) {
     g[x.id] = {
       league_id: x.league_id || '', league: x.league_name || '', round: x.round_number ?? null, date: x.date || '',
+      label: x.bracket_label || '',
       time: x.time || '', court: x.court ? String(x.court) : '', status: x.status || '',
       a: x.team_a_id || '', b: x.team_b_id || '', an: x.team_a_name || x.team_a_placeholder || '', bn: x.team_b_name || x.team_b_placeholder || '',
       sa: x.score_a ?? null, sb: x.score_b ?? null, sets: x.sets_summary || '', win: x.winner_team_id || '', tech: !!x.is_technical_win,
@@ -65,7 +66,7 @@ export function diff(prev, next) {
   const push = (g, kind, text) => out.push({ league_id: g.league_id, ours: g.a === OUR_TEAM_ID || g.b === OUR_TEAM_ID, kind, round: g.round, text });
   for (const [id, g] of Object.entries(next.games)) {
     const o = prev.games[id];
-    const where = `(מחזור ${g.round ?? '—'}${g.date ? `, ${fmtDate(g.date)}` : ''})`;
+    const where = `(${g.label || `מחזור ${g.round ?? '—'}`}${g.date ? `, ${fmtDate(g.date)}` : ''})`;
     if (!o) { push(g, 'new', `➕ משחק חדש: ${vs(g)} ${where}`); continue; }
     if (g.status === FINISHED && (o.status !== FINISHED || o.sa !== g.sa || o.sb !== g.sb || o.sets !== g.sets || o.win !== g.win)) {
       push(g, 'result', resultLine(g));

@@ -9,7 +9,7 @@ const OUR_LEAGUE_NAME = 'ליגה שנייה';
 const FINISHED = 'הסתיים';
 const CACHE_KEY = 'fl-cache-v1';
 const AUTO_REFRESH_MS = 2 * 60 * 1000;
-const APP_VERSION = 22;
+const APP_VERSION = 23;
 
 // Same queries the league site itself makes for its public pages.
 const SOURCES = {
@@ -64,7 +64,6 @@ function writeCache(d) {
 
 function setData(d) {
   data = d;
-  estimateTimes(data.games);
   ourTeam = data.teams.find(t => t.id === OUR_TEAM_ID)
     || data.teams.find(t => OUR_TEAM_NAME_RE.test(t.name) && t.league_name === OUR_LEAGUE_NAME)
     || null;
@@ -129,29 +128,7 @@ function scoreText(g, s) {
   return g.sets_summary || '';
 }
 
-// Rounds the league hasn't timed yet get the first fully-timed round's time slots, in the order the
-// official site lists the games (the API order). Shown as "משוער"; official times always win.
-function estimateTimes(games) {
-  const rounds = {};
-  for (const g of games) {
-    delete g.est_time;
-    if (g.round_number == null || g.is_final_four || (g.game_type && g.game_type !== 'regular')) continue;
-    (rounds[`${g.league_id}|${g.round_number}`] ||= []).push(g);
-  }
-  const template = {};
-  for (const [key, gs] of Object.entries(rounds)) {
-    const [lid, rn] = key.split('|');
-    if (gs.every(g => g.time) && (!template[lid] || Number(rn) < template[lid].rn)) {
-      template[lid] = { rn: Number(rn), times: gs.map(g => g.time).sort() };
-    }
-  }
-  for (const [key, gs] of Object.entries(rounds)) {
-    const t = template[key.split('|')[0]];
-    if (!t || gs.some(g => g.time)) continue;
-    gs.forEach((g, i) => { if (t.times[i]) g.est_time = t.times[i]; });
-  }
-}
-const timeOf = g => g.time || g.est_time || '';
+const timeOf = g => g.time || '';
 const SLOT_MINUTES = 25;
 // Over = result entered, or (no result yet) its slot has passed: an earlier day, or today and more
 // than one slot after its official/estimated start. Lets "המשחק הבא" move on before results come in.
@@ -167,10 +144,49 @@ function isOver(g, now = new Date()) {
 }
 const IL_CLOCK = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
 
+const BRACKET_ORDER = { cr1: 1, cr2: 2, sf1: 3, sf2: 4, third: 5, final: 6 };
 function gameSort(a, b) {
   return (a.date || '9999').localeCompare(b.date || '9999')
     || (timeOf(a) || '99:99').localeCompare(timeOf(b) || '99:99')
+    || (BRACKET_ORDER[a.bracket_key] || 0) - (BRACKET_ORDER[b.bracket_key] || 0)
     || (a.round_number || 0) - (b.round_number || 0);
+}
+
+// ---- Playoffs -----------------------------------------------------------
+// Crossovers (3v6, 4v5) on the last regular date, then the Final Four. Until the league fills in the
+// teams, games carry placeholders ("מקום 3", "מנצחת הצלבה 1"); we resolve them from the live table
+// and from finished playoff games, marked as "כרגע".
+const isPlayoff = g => !!g && (g.is_final_four || ['crossover', 'semifinal', 'final', 'third'].includes(g.game_type));
+const roundLabel = (n, g) => (isPlayoff(g) && g.bracket_label ? g.bracket_label : n >= 90 ? 'פיינל פור' : `מחזור ${n ?? '—'}`);
+
+// → { team, projected } for side s of game g (team null when it can't be known yet).
+function resolveSide(g, s, depth = 0) {
+  const id = teamIdOf(g, s);
+  if (id) return { team: teamById(id), projected: false };
+  const ph = g[`team_${s}_placeholder`] || '', src = g[`source_${s}`] || '';
+  const m = ph.match(/^מקום\s*(\d+)$/);
+  if (m) {
+    const table = standings(g.league_id);
+    const row = table.some(r => r.played) ? table[Number(m[1]) - 1] : null;
+    return { team: row ? row.team : null, projected: true };
+  }
+  const sm = src.match(/^(\w+)_(winner|loser)$/);
+  if (sm && depth < 3) {
+    const from = data.games.find(x => x.league_id === g.league_id && x.bracket_key === sm[1]);
+    if (from && isFinished(from)) {
+      const w = winnerSide(from);
+      if (w) return resolveSide(from, sm[2] === 'winner' ? w : other(w), depth + 1);
+    }
+  }
+  return { team: null, projected: true };
+}
+function playoffGames(leagueId) {
+  return data.games.filter(g => g.league_id === leagueId && isPlayoff(g)).sort(gameSort);
+}
+// The playoff game this team is (projected to be) in: by id once set, else by resolved placeholder.
+function projectedSide(g, teamId) {
+  for (const s of ['a', 'b']) { const r = resolveSide(g, s); if (r.team && r.team.id === teamId) return s; }
+  return null;
 }
 
 function gamesOf(teamId) {
@@ -293,7 +309,7 @@ function teamLink(id, name) {
 }
 function whenText(g) {
   const bits = [];
-  bits.push(g.time ? g.time : g.est_time ? `${g.est_time} <span class="est">משוער</span>` : 'שעה תפורסם');
+  bits.push(g.time ? g.time : 'שעה תפורסם');
   if (g.court) bits.push(`מגרש ${esc(g.court)}`);
   return bits.join(' · ');
 }
@@ -342,7 +358,7 @@ function viewHome() {
         <div class="next-label">המשחק הבא · ${relDay(daysUntil(next.date)) || fmtDate(next.date)}</div>
         <div class="next-vs">נגד ${dot(opp)} <strong>${esc(teamName(next, os))}</strong></div>
         ${opp && opp.players.length ? `<div class="next-players">(${opp.players.map(esc).join(', ')})</div>` : ''}
-        <div class="next-meta">מחזור ${next.round_number ?? '—'} · ${fmtDate(next.date)} · ${whenText(next)}</div>
+        <div class="next-meta">${esc(roundLabel(next.round_number, next))} · ${fmtDate(next.date)} · ${whenText(next)}</div>
         ${opp ? `<div class="next-meta">${rankOf(opp.id) ? `מקום ${rankOf(opp.id)} בטבלה · ` : ''}מאזן היריבה: ${recordText(recordOf(opp.id))}</div>` : ''}
         <div class="next-cta">לחצו לפרטי היריבה ←</div>
       </a>`;
@@ -363,7 +379,7 @@ function viewHome() {
   for (const grp of groups) {
     const dd = daysUntil(grp.date);
     html += `<div class="round">
-      <div class="round-head"><span>מחזור ${grp.round ?? '—'}</span><span>${fmtDate(grp.date)}${dd !== null && dd >= 0 && dd <= 7 ? ` · ${relDay(dd)}` : ''}</span></div>`;
+      <div class="round-head"><span>${esc(roundLabel(grp.round, grp.games[0]))}</span><span>${fmtDate(grp.date)}${dd !== null && dd >= 0 && dd <= 7 ? ` · ${relDay(dd)}` : ''}</span></div>`;
     for (const g of grp.games) {
       const s = sideOf(g, ourTeam.id), os = other(s);
       const oppId = teamIdOf(g, os), opp = teamById(oppId);
@@ -382,7 +398,37 @@ function viewHome() {
     }
     html += `</div>`;
   }
-  return html;
+  return html + playoffBlock(table, started);
+}
+
+// Our road through the playoffs, from the live table, plus the whole bracket.
+function playoffBlock(table, started) {
+  const po = playoffGames(ourTeam.league_id);
+  if (!po.length) return '';
+  const row = table.find(r => r.team.id === ourTeam.id);
+  const mine = po.filter(g => projectedSide(g, ourTeam.id));
+  const confirmed = mine.filter(g => sideOf(g, ourTeam.id));
+  let status;
+  if (!started || !row) status = 'הפלייאוף ייקבע לפי הטבלה בסוף העונה.';
+  else if (confirmed.length) status = 'עלינו לפלייאוף! 🎉';
+  else if (mine.length) {
+    // The next playoff game we're (projected to be) in; once all are played, the last one.
+    const g = mine.find(x => !isFinished(x)) || mine[mine.length - 1];
+    const s = projectedSide(g, ourTeam.id), opp = resolveSide(g, other(s));
+    const vs = opp.team ? `<strong>${esc(opp.team.name)}</strong>` : esc(teamName(g, other(s)));
+    status = isFinished(g)
+      ? `${g.bracket_label ? esc(g.bracket_label) : 'פלייאוף'}: ${winnerSide(g) === s ? 'ניצחנו' : 'הפסדנו'} את ${vs} ${esc(scoreText(g, s))}`
+      : `כרגע במקום ${row.rank}: ${g.bracket_label ? esc(g.bracket_label) : 'פלייאוף'} ב${fmtDate(g.date)} נגד ${vs}`;
+  } else if (row.rank <= 2) status = `כרגע במקום ${row.rank}: עולים ישר לחצי הגמר`;
+  else status = `כרגע במקום ${row.rank}, מחוץ לפלייאוף. מקומות 1–6 עולים.`;
+  let html = `<h2 class="section-title">פלייאוף</h2>
+    <div class="po-status">${status}<small>לפי הטבלה כרגע. יתעדכן עם כל תוצאה ועם פרסום הקבוצות באתר הליגה.</small></div>`;
+  let date = '';
+  for (const g of po) {
+    if (g.date !== date) { if (date) html += `</div>`; html += `<div class="round"><div class="round-head"><span>${g.round_number >= 90 ? 'פיינל פור' : 'הצלבות'}</span><span>${fmtDate(g.date)}</span></div>`; date = g.date; }
+    html += fixtureRow(g, !!projectedSide(g, ourTeam.id));
+  }
+  return html + `</div>`;
 }
 
 function viewTeam(id) {
@@ -500,7 +546,7 @@ function viewSchedule(roundParam) {
   const nextRound = (games.find(g => !isFinished(g)) || {}).round_number;
   const round = roundParam === 'all' ? 'all' : roundParam != null && rounds.includes(Number(roundParam)) ? Number(roundParam) : (nextRound ?? rounds[0] ?? 'all');
   let html = `<h1 class="page-title">לוח משחקים</h1>${leaguePicker(lid)}
-    <div class="chips-scroll">${rounds.map(n => `<a class="pill ${round === n ? 'on' : ''}" href="#/schedule/${n}">מחזור ${n}</a>`).join('')}<a class="pill ${round === 'all' ? 'on' : ''}" href="#/schedule/all">הכל</a></div>`;
+    <div class="chips-scroll">${rounds.map(n => `<a class="pill ${round === n ? 'on' : ''}" href="#/schedule/${n}">${n >= 90 ? 'פיינל פור' : `מחזור ${n}`}</a>`).join('')}<a class="pill ${round === 'all' ? 'on' : ''}" href="#/schedule/all">הכל</a></div>`;
   const shown = round === 'all' ? games : games.filter(g => g.round_number === round);
   if (!shown.length) return html + `<div class="empty">אין משחקים להצגה.</div>`;
 
@@ -512,24 +558,30 @@ function viewSchedule(roundParam) {
     grp.games.push(g);
   }
   for (const grp of groups) {
-    html += `<div class="round"><div class="round-head"><span>מחזור ${grp.round ?? '—'}</span><span>${fmtDate(grp.date)}</span></div>`;
-    for (const g of grp.games) {
-      const w = winnerSide(g);
-      const ours = ourTeam && sideOf(g, ourTeam.id);
-      const side = s => {
-        const id = teamIdOf(g, s), t = teamById(id);
-        const name = id ? `<a href="#/team/${esc(id)}">${esc(teamName(g, s))}</a>` : esc(teamName(g, s));
-        const players = t && t.players.length ? `<small class="fx-players">(${t.players.map(esc).join(', ')})</small>` : '';
-        return `<div class="fx-team ${w === s ? 'won' : w ? 'lost' : ''}"><div class="fx-name">${name}${players}</div>${dot(t)}</div>`;
-      };
-      const mid = isFinished(g)
-        ? `<div class="fx-score">${esc(scoreText(g, 'a'))}</div>`
-        : `<div class="fx-time">${g.time ? esc(g.time) : g.est_time ? `${esc(g.est_time)}<small class="est">משוער</small>` : '—'}${g.court ? `<small>מגרש ${esc(g.court)}</small>` : ''}</div>`;
-      html += `<div class="fixture ${ours ? 'fx-ours' : ''}">${side('a')}${mid}${side('b').replace('fx-team', 'fx-team fx-b')}</div>`;
-    }
+    html += `<div class="round"><div class="round-head"><span>${grp.round >= 90 ? 'פיינל פור' : `מחזור ${grp.round ?? '—'}`}</span><span>${fmtDate(grp.date)}</span></div>`;
+    for (const g of grp.games) html += fixtureRow(g, ourTeam && (sideOf(g, ourTeam.id) || (isPlayoff(g) && projectedSide(g, ourTeam.id))));
     html += `</div>`;
   }
   return html;
+}
+
+// One game as "team A · time/score · team B". Playoff games get their label, and placeholder
+// sides show who holds that spot right now ("כרגע").
+function fixtureRow(g, ours) {
+  const w = winnerSide(g);
+  const side = s => {
+    const r = resolveSide(g, s), t = r.team, id = teamIdOf(g, s);
+    const label = id ? `<a href="#/team/${esc(id)}">${esc(teamName(g, s))}</a>` : esc(teamName(g, s));
+    const sub = !id && t
+      ? `<small class="fx-players">כרגע: <a href="#/team/${esc(t.id)}">${esc(t.name)}</a></small>`
+      : t && t.players.length ? `<small class="fx-players">(${t.players.map(esc).join(', ')})</small>` : '';
+    return `<div class="fx-team ${w === s ? 'won' : w ? 'lost' : ''}"><div class="fx-name">${label}${sub}</div>${dot(t)}</div>`;
+  };
+  const mid = isFinished(g)
+    ? `<div class="fx-score">${esc(scoreText(g, 'a'))}</div>`
+    : `<div class="fx-time">${g.time ? esc(g.time) : '—'}${g.court ? `<small>מגרש ${esc(g.court)}</small>` : ''}</div>`;
+  const tag = isPlayoff(g) && g.bracket_label ? `<div class="fx-tag">${esc(g.bracket_label)}</div>` : '';
+  return `<div class="fixture ${ours ? 'fx-ours' : ''} ${tag ? 'fx-po' : ''}">${tag}${side('a')}${mid}${side('b').replace('fx-team', 'fx-team fx-b')}</div>`;
 }
 
 function viewTeams() {
